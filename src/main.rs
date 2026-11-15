@@ -242,12 +242,20 @@ fn save_with_baus(val: String) -> Result<Vec<String>, Box<dyn Error>> {
 fn config_dir_path(configuration_directory_path: Option<String>) -> Result<String, Box<dyn Error>> {
     match configuration_directory_path {
         Some(dir) => Ok(dir),
-        None => Ok(format!(
-            "{}/vmux/",
-            dirs::config_dir()
-                .ok_or_else(|| Box::new(ConfigDirNotFound))?
-                .to_string_lossy()
-        )),
+        None => {
+            // like the README says, use ~/.config/vmux (or $XDG_CONFIG_HOME/vmux)
+            // on every platform: dirs::config_dir() is ~/Library/Application
+            // Support on macOS, so hooks and wallpapers were not found there
+            let xdg = env::var("XDG_CONFIG_HOME").ok().filter(|x| !x.is_empty());
+            let base = if let Some(xdg) = xdg {
+                PathBuf::from(xdg)
+            } else {
+                dirs::home_dir()
+                    .ok_or_else(|| Box::new(ConfigDirNotFound))?
+                    .join(".config")
+            };
+            Ok(format!("{}/vmux/", base.to_string_lossy()))
+        }
     }
 }
 
