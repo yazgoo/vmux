@@ -679,10 +679,23 @@ fn trigger_in_vim_hook(
 #[logfn(Debug)]
 #[logfn_inputs(Debug)]
 fn send_sync(handle: &Handle, command: String, vmux_server_file: Option<String>) {
-    let join_handle = handle.spawn(async move {
-        let _ = send(command, vmux_server_file.clone()).await;
-    });
-    futures::executor::block_on(join_handle).unwrap();
+    // Must be called outside of any async context (main is synchronous).
+    // Nesting futures::executor::block_on(join_handle) inside tokio's block_on
+    // used to livelock: every completed JoinHandle consumes tokio's coop budget
+    // (128) of the never-yielding main task, so after ~64 session switches the
+    // JoinHandle returned Pending forever and vmux spun at 100% CPU on a blank
+    // screen.
+    let _ = handle.block_on(send(command, vmux_server_file));
+}
+
+/// Aborts the wrapped task when dropped, including when the enclosing future
+/// is cancelled (e.g. by a timeout).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn send(command: String, vmux_server_file: Option<String>) -> Result<(), Box<dyn Error>> {
@@ -700,7 +713,10 @@ async fn send(command: String, vmux_server_file: Option<String>) -> Result<(), B
             writer.compat_write(),
             handler,
         );
-        let _io_handle = tokio::spawn(io);
+        // Stop the IO task once done: otherwise it keeps the connection to nvim
+        // open forever, leaking one socket per command in this process (and in
+        // every session server forked from it).
+        let _io_handle = AbortOnDrop(tokio::spawn(io));
         neovim.command(&command).await?;
         Ok::<(), Box<dyn Error>>(())
     })
@@ -811,9 +827,12 @@ fn setup_logger() -> Result<(), fern::InitError> {
     Ok(())
 }
 
-#[tokio::main]
-pub async fn main() -> Result<(), Box<dyn Error>> {
-    let handle = Handle::current();
+// main is deliberately synchronous: the selector / attach loop is blocking code
+// that runs async work through `Handle::block_on` (see send_sync), which must
+// not be called from within an async context.
+pub fn main() -> Result<(), Box<dyn Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let handle = runtime.handle().clone();
     let mut args = Args::parse();
     if args.debug {
         setup_logger()?;
@@ -831,10 +850,10 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 show_session_list(args.session_group)?;
             } else if action == "send" {
                 let command = &args.command[1..].join(" ");
-                send(command.to_string(), None).await?;
+                runtime.block_on(send(command.to_string(), None))?;
             } else if action == "edit" {
                 let edited_file_path = &args.command[1..].join(" ");
-                edit(edited_file_path).await?;
+                runtime.block_on(edit(edited_file_path))?;
             } else {
                 help();
             }

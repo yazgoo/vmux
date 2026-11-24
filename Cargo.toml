@@ -27,7 +27,6 @@ tokio-util = { version = "0.7", features = [ "compat" ] }
 dirs = "4.0"
 clap = { version = "4.2", features = ["derive"] }
 diss = { path = "../diss" }
-futures = "0.3"
 log = "0.4"
 log-derive = "0.4"
 fern = "0.6"
