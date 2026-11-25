@@ -64,8 +64,15 @@ export VMUX_EDITOR
 [ -z "$vmux_server_file" ] && return
 # specific stuff to vmux session
 export EDITOR=vmux-editor
-cd() {  
-  builtin cd "$@";
-  vmux_send :tcd "$PWD"
-  echo "$PWD" > ~/.cwd;
+cd() {
+  builtin cd "$@" || return
+  # Only follow directory changes made interactively: non-interactive shells
+  # that inherit this function (e.g. tools like Claude Code, which snapshot the
+  # user's shell functions) must not change the vmux session's directory.
+  case $- in
+    *i*)
+      vmux_send :tcd "$PWD"
+      echo "$PWD" > ~/.cwd
+      ;;
+  esac
 }
