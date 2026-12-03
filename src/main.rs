@@ -29,6 +29,8 @@ use tokio_util::compat::TokioAsyncWriteCompatExt; // 1.0.2 // 1.0.2
 use rand::seq::IteratorRandom;
 use std::fs;
 
+mod search;
+
 #[derive(RustEmbed)]
 #[folder = "assets"]
 struct Asset;
@@ -475,7 +477,7 @@ pub fn selector(
 ) -> Result<(), Box<dyn Error>> {
     print!("{}{}", termion::clear::All, termion::cursor::Goto(1, 1));
     let lines = list(
-        previous_session_name,
+        previous_session_name.clone(),
         diss_options.configuration_directory_path.clone(),
         diss_options.session_group.clone(),
     )?;
@@ -499,8 +501,8 @@ pub fn selector(
     let margin_r = margin_h / 5;
     let margin_l = 4 * margin_h / 5;
 
-    // adjust for skim UI components
-    let height = height + 2;
+    // adjust for skim UI components (prompt, info and header lines)
+    let height = height + 3;
 
     let margin_v = if lines_n > height {
         (lines_n - height) / 2
@@ -519,6 +521,8 @@ pub fn selector(
     options.no_mouse = false;
     let margin = format!("{},{},{},{}", margin_v, margin_r, margin_v, margin_l);
     options.margin = Some(&margin);
+    options.header = Some("ctrl-s: grep buffers");
+    options.expect = Some(SEARCH_KEY_NAME.to_string());
     if let Some(img) = random_image(diss_options.configuration_directory_path.clone())? {
         render_image_fitting_terminal(&img)
     }
@@ -536,15 +540,100 @@ pub fn selector(
     drop(tx);
 
     push_plain_keyboard_protocol();
-    let selected_items = Skim::run_with(&options, Some(rx))
+    let output = Skim::run_with(&options, Some(rx));
+    pop_keyboard_protocol();
+    if let Some(out) = &output {
+        if out.final_key == SEARCH_KEY {
+            return search_selector(
+                handle,
+                previous_session_name,
+                out.query.clone(),
+                diss_options,
+            );
+        }
+    }
+    let selected_items = output
         .map(|out| out.selected_items)
         .unwrap_or_else(Vec::new);
-    pop_keyboard_protocol();
     for item in selected_items.iter() {
         let res = item.output();
         run_switch_result(handle, res.to_string(), diss_options)?;
     }
     Ok(())
+}
+
+/// Key switching between the session list and the buffer search.
+const SEARCH_KEY: Key = Key::Ctrl('s');
+const SEARCH_KEY_NAME: &str = "ctrl-s";
+
+/// Search screen: fuzzy search of the nvim buffers (terminals and files) of
+/// all the running sessions, then jumps to the chosen line.
+fn search_selector(
+    handle: &Handle,
+    previous_session_name: String,
+    query: String,
+    diss_options: &DissOptions,
+) -> Result<(), Box<dyn Error>> {
+    print!("{}{}", termion::clear::All, termion::cursor::Goto(1, 1));
+    let mut options = SkimOptions::<'_> {
+        no_clear_start: true,
+        no_mouse: false,
+        ..Default::default()
+    };
+    options.prompt = Some("search> ");
+    options.query = Some(&query);
+    options.header = Some("buffer search │ enter: jump │ ctrl-s / esc: back to sessions");
+    options.margin = Some("1,2,1,2");
+    options.expect = Some(SEARCH_KEY_NAME.to_string());
+    options.cmd_collector = Rc::new(RefCell::new(SkimItemReader::new(
+        SkimItemReaderOption::default(),
+    )));
+
+    let (tx, rx): (SkimItemSender, SkimItemReceiver) = unbounded();
+    let producer_handle = handle.clone();
+    let session_group = diss_options.session_group.clone();
+    std::thread::spawn(move || search::produce_items(producer_handle, session_group, tx));
+
+    push_plain_keyboard_protocol();
+    let output = Skim::run_with(&options, Some(rx));
+    pop_keyboard_protocol();
+    let target = match output {
+        Some(out) if !out.is_abort && out.final_key != SEARCH_KEY => {
+            out.selected_items.first().and_then(|item| {
+                (**item)
+                    .as_any()
+                    .downcast_ref::<search::SearchItem>()
+                    .map(|i| i.target.clone())
+            })
+        }
+        _ => None,
+    };
+    match target {
+        Some(target) => jump(handle, &target, diss_options),
+        None => selector(handle, previous_session_name, diss_options),
+    }
+}
+
+/// Focuses the target buffer (and line) in its session's nvim, then attaches
+/// to that session.
+fn jump(
+    handle: &Handle,
+    target: &search::JumpTarget,
+    diss_options: &DissOptions,
+) -> Result<(), Box<dyn Error>> {
+    match handle.block_on(exec_lua(
+        search::FOCUS_LUA,
+        vec![target.buf.into(), target.line.into()],
+        &target.server_file,
+        Duration::from_secs(2),
+    )) {
+        Ok(found) => log::debug!("focus {:?}: {}", target, found),
+        Err(e) => log::debug!("focus {:?} failed: {}", target, e),
+    }
+    let full_name =
+        get_session_full_name(target.display_name.clone(), &diss_options.session_group)?;
+    save_with_baus(full_name)?;
+    attach(handle, target.display_name.clone(), diss_options)
 }
 
 #[logfn(Debug)]
@@ -698,25 +787,47 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+type NvimWriter = Compat<WriteHalf<Connection>>;
+type NvimIo = AbortOnDrop<Result<(), Box<nvim_rs::error::LoopError>>>;
+
+/// Connects to the nvim RPC server at `server_file`. The connection lasts as
+/// long as the returned IO guard is alive.
+async fn connect_nvim(server_file: &str) -> Result<(Neovim<NvimWriter>, NvimIo), Box<dyn Error>> {
+    let stream = Endpoint::connect(Path::new(server_file)).await?;
+    let (reader, writer) = split(stream);
+    let (neovim, io) =
+        Neovim::<NvimWriter>::new(reader.compat(), writer.compat_write(), Dummy::new());
+    // Stop the IO task once done: otherwise it keeps the connection to nvim
+    // open forever, leaking one socket per command in this process (and in
+    // every session server forked from it).
+    Ok((neovim, AbortOnDrop(tokio::spawn(io))))
+}
+
+/// Runs a Lua chunk (receiving `args` as `...`) in the nvim at `server_file`.
+async fn exec_lua(
+    code: &str,
+    args: Vec<nvim_rs::Value>,
+    server_file: &str,
+    timeout: Duration,
+) -> Result<nvim_rs::Value, Box<dyn Error>> {
+    match tokio::time::timeout(timeout, async {
+        let (neovim, _io) = connect_nvim(server_file).await?;
+        Ok::<_, Box<dyn Error>>(neovim.exec_lua(code, args).await?)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(format!("timed out running lua on nvim server {}", server_file).into()),
+    }
+}
+
 async fn send(command: String, vmux_server_file: Option<String>) -> Result<(), Box<dyn Error>> {
     let vmux_server_file =
         vmux_server_file.unwrap_or_else(|| env::var("vmux_server_file").unwrap());
     // Guard against a stale or unresponsive nvim server socket: connecting to /
     // sending on it can otherwise hang forever, freezing vmux when (re)attaching.
     match tokio::time::timeout(Duration::from_secs(2), async {
-        let handler = Dummy::new();
-        let path = Path::new(&vmux_server_file);
-        let stream = Endpoint::connect(path).await?;
-        let (reader, writer) = split(stream);
-        let (neovim, io) = Neovim::<Compat<WriteHalf<Connection>>>::new(
-            reader.compat(),
-            writer.compat_write(),
-            handler,
-        );
-        // Stop the IO task once done: otherwise it keeps the connection to nvim
-        // open forever, leaking one socket per command in this process (and in
-        // every session server forked from it).
-        let _io_handle = AbortOnDrop(tokio::spawn(io));
+        let (neovim, _io) = connect_nvim(&vmux_server_file).await?;
         neovim.command(&command).await?;
         Ok::<(), Box<dyn Error>>(())
     })

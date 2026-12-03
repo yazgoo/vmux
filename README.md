@@ -131,6 +131,17 @@ bass source <path-to-setup_vmux.sh> <your_editor>
 
 You can leave current session with `CTRL+g`. (you can change default escape key from `CTRL+g` (with `-e a`) to `CTRL+a` ).
 
+### search buffers and jump (`CTRL+s`)
+
+In the session list, `CTRL+s` switches to a fuzzy search over the neovim buffers of all
+running sessions (`CTRL+s` or `Esc` goes back to the list):
+terminals (their last 2000 lines, titled with the terminal title) and loaded files.
+Picking a line attaches the session, focuses the window showing that buffer
+(or opens it in a new tab), and moves to the line for files.
+
+Full-screen terminal applications (such as coding agents) only keep their current
+screen in the terminal buffer, so only what they currently display is searchable.
+
 ### usage within vim/neovim
 
 [video demo](https://www.youtube.com/watch?v=TIZZL5dFtQc)
