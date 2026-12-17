@@ -129,6 +129,8 @@ bass source <path-to-setup_vmux.sh> <your_editor>
 - exit (via `Detach`)
 - open an existing session
 
+Sessions with activity since you last left them (new terminal output, edited files) are marked with `●`.
+
 You can leave current session with `CTRL+g`. (you can change default escape key from `CTRL+g` (with `-e a`) to `CTRL+a` ).
 
 ### search buffers and jump (`CTRL+s`)

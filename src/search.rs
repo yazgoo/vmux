@@ -132,7 +132,7 @@ pub fn produce_items(handle: Handle, session_group: String, tx: SkimItemSender) 
         }
     };
     for session in sessions {
-        let server_file = format!("/tmp/vim-server-{}", session.display_name);
+        let server_file = crate::server_file_path(&session.display_name);
         let args = vec![Value::from(MAX_TERMINAL_LINES), Value::from(MAX_FILE_LINES)];
         let buffers = match handle.block_on(crate::exec_lua(
             BUFFERS_LUA,

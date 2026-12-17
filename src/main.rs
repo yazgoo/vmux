@@ -29,6 +29,7 @@ use tokio_util::compat::TokioAsyncWriteCompatExt; // 1.0.2 // 1.0.2
 use rand::seq::IteratorRandom;
 use std::fs;
 
+mod activity;
 mod search;
 
 #[derive(RustEmbed)]
@@ -37,12 +38,28 @@ struct Asset;
 
 #[derive(Debug, Clone)]
 struct Item {
+    /// displayed (and matched) line
     text: String,
+    /// value of the item once selected
+    output: String,
+}
+
+impl Item {
+    fn new(text: String) -> Item {
+        Item {
+            output: text.clone(),
+            text,
+        }
+    }
 }
 
 impl SkimItem for Item {
-    fn text(&self) -> Cow<str> {
+    fn text(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.text)
+    }
+
+    fn output(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.output)
     }
 
     fn preview(&self, _context: PreviewContext) -> ItemPreview {
@@ -358,18 +375,32 @@ fn session_name_hook(
     }
 }
 
+/// Session list entries: the sessions (marked when they changed since they
+/// were last seen), then the commands.
 #[logfn(Debug)]
-#[logfn_inputs(Debug)]
 fn list(
+    handle: &Handle,
     previous_session_name: String,
     configuration_directory_path: Option<String>,
     session_group: String,
-) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut res = list_sessions_with_baus(previous_session_name, session_group)?;
+) -> Result<Vec<Item>, Box<dyn Error>> {
+    let sessions = list_sessions_with_baus(previous_session_name, session_group)?;
+    let changed = activity::changed_sessions(handle, &sessions);
+    let mut res: Vec<Item> = sessions.into_iter().map(Item::new).collect();
     let hook = list_sessions_name_hook(configuration_directory_path)?;
     let cmds = vec!["Detach".to_string(), "New".to_string()];
-    res.extend(cmds);
-    res.extend(hook);
+    res.extend(cmds.into_iter().chain(hook).map(Item::new));
+    if !changed.is_empty() {
+        // keep the entries aligned with the marked ones
+        for item in res.iter_mut() {
+            let marker = if changed.contains(&item.output) {
+                activity::MARKER
+            } else {
+                " "
+            };
+            item.text = format!("{} {}", marker, item.output);
+        }
+    }
     Ok(res)
 }
 
@@ -443,7 +474,8 @@ fn run_diss_and_selector(
         &diss_options.escape_key
     );
     diss::run(session_name, command, env, diss_options.escape_key.clone())?;
-    trigger_in_vim_hook(handle, server_file, "Detach".into())?;
+    trigger_in_vim_hook(handle, server_file.clone(), "Detach".into())?;
+    activity::mark_seen(handle, &server_file);
     selector(handle, session_name.into(), diss_options)
 }
 
@@ -477,6 +509,7 @@ pub fn selector(
 ) -> Result<(), Box<dyn Error>> {
     print!("{}{}", termion::clear::All, termion::cursor::Goto(1, 1));
     let lines = list(
+        handle,
         previous_session_name.clone(),
         diss_options.configuration_directory_path.clone(),
         diss_options.session_group.clone(),
@@ -488,9 +521,8 @@ pub fn selector(
 
     let height = lines.len() as u16;
     let width = lines
-        .clone()
-        .into_iter()
-        .fold(0, |acc, x| std::cmp::max(acc, x.len())) as u16;
+        .iter()
+        .fold(0, |acc, x| std::cmp::max(acc, x.text.chars().count())) as u16;
 
     let margin_h = if columns > width + 8 {
         columns - width - 8
@@ -535,7 +567,7 @@ pub fn selector(
     let (tx, rx): (SkimItemSender, SkimItemReceiver) = unbounded();
 
     for line in lines {
-        tx.send(Arc::new(Item { text: line }))?;
+        tx.send(Arc::new(line))?;
     }
     drop(tx);
 
@@ -680,7 +712,12 @@ fn get_server_file(
     session_group: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
     let id = unique_prefix(session_prefix, session_group)?;
-    Ok((id.clone(), format!("/tmp/vim-server-{}", &id)))
+    Ok((id.clone(), server_file_path(&id)))
+}
+
+/// Path of the nvim RPC socket of a session.
+fn server_file_path(display_name: &str) -> String {
+    format!("/tmp/vim-server-{}", display_name)
 }
 
 #[logfn(Debug)]
